@@ -1,11 +1,15 @@
 use crate::daemon::send_request;
-use crate::protocol::{ClipboardContent, ClipboardItem, Request, Response};
+use crate::protocol::{ui_socket_path, ClipboardContent, ClipboardItem, Request, Response};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use eframe::egui;
 use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn run_popup() -> Result<(), eframe::Error> {
+    ensure_single_popup_instance();
+
     let items = match send_request(&Request::GetHistory) {
         Ok(Response::History(list)) => list,
         _ => Vec::new(),
@@ -27,6 +31,25 @@ pub fn run_popup() -> Result<(), eframe::Error> {
         options,
         Box::new(move |cc| Ok(Box::new(WinClipApp::new(cc, items)))),
     )
+}
+
+/// Closes any lingering hidden popup process so only one popup exists at a time.
+fn ensure_single_popup_instance() {
+    let sock = ui_socket_path();
+    if let Ok(mut stream) = UnixStream::connect(&sock) {
+        let _ = stream.write_all(b"EXIT\n");
+        let _ = stream.flush();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let _ = std::fs::remove_file(&sock);
+    if let Ok(listener) = UnixListener::bind(&sock) {
+        std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                let _ = std::fs::remove_file(ui_socket_path());
+                std::process::exit(0);
+            }
+        });
+    }
 }
 
 struct ThemeColors {
@@ -125,8 +148,6 @@ impl WinClipApp {
     }
 
     fn select_and_close(&mut self, ctx: &egui::Context, id: u64) {
-        // Set clipboard directly from the focused GUI window (required for Wayland),
-        // AND notify daemon (which also persists X11 ownership & triggers Ctrl+V on X11).
         if let Some(item) = self.items.iter().find(|i| i.id == id) {
             if let ClipboardContent::Text(text) = &item.content {
                 ctx.copy_text(text.clone());
@@ -134,12 +155,13 @@ impl WinClipApp {
         }
         let _ = send_request(&Request::SelectItem(id));
 
-        // Hide the window instead of exiting immediately so Wayland/X11 clipboard
-        // selection stays alive long enough for the user to paste with Ctrl+V.
-        self.hidden_until = Some(Instant::now() + Duration::from_secs(30));
+        // Linger hidden for 10s so Wayland/X11 clipboard stays alive for Ctrl+V;
+        // opening winclip again immediately replaces this hidden process.
+        self.hidden_until = Some(Instant::now() + Duration::from_secs(10));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(30));
+            std::thread::sleep(Duration::from_secs(10));
+            let _ = std::fs::remove_file(ui_socket_path());
             std::process::exit(0);
         });
     }
@@ -181,7 +203,6 @@ impl eframe::App for WinClipApp {
             return;
         }
 
-        // Sync egui visuals with dark_mode so search box & scrollbars update too.
         if self.dark_mode != ctx.style().visuals.dark_mode {
             ctx.set_visuals(if self.dark_mode {
                 egui::Visuals::dark()
@@ -262,7 +283,6 @@ impl eframe::App for WinClipApp {
         egui::CentralPanel::default()
             .frame(outer_frame)
             .show(ctx, |ui| {
-                // Header Bar: drag ONLY on the title label (never wrapping the right buttons!)
                 ui.horizontal(|ui| {
                     let title_resp = ui
                         .add(
@@ -279,14 +299,12 @@ impl eframe::App for WinClipApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Vector Close (X) button
                         if icon_button(ui, &theme, "Close (Esc)", |painter, rect, color| {
                             draw_cross_icon(painter, rect.center(), 4.5, color);
                         }) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
 
-                        // Vector Theme toggle button
                         let is_dark = self.dark_mode;
                         if icon_button(ui, &theme, "Toggle theme", |painter, rect, color| {
                             if is_dark {
@@ -298,7 +316,6 @@ impl eframe::App for WinClipApp {
                             self.dark_mode = !self.dark_mode;
                         }
 
-                        // "Clear all" pill button
                         let clear_btn = ui.add(
                             egui::Button::new(
                                 egui::RichText::new("Clear all")
@@ -317,7 +334,6 @@ impl eframe::App for WinClipApp {
 
                 ui.add_space(8.0);
 
-                // Compact search bar
                 let search_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
                         .hint_text("Search clipboard... ( / )")
@@ -375,7 +391,6 @@ impl eframe::App for WinClipApp {
                     return;
                 }
 
-                // Scrollable list of Windows-style clipboard cards
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -402,7 +417,6 @@ impl eframe::App for WinClipApp {
                             card_frame.show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_top(|ui| {
-                                    // Clickable LEFT content area
                                     let content_width = (ui.available_width() - 56.0).max(100.0);
                                     let left_resp = ui
                                         .allocate_ui(egui::vec2(content_width, 0.0), |ui| {
@@ -474,7 +488,6 @@ impl eframe::App for WinClipApp {
                                         clicked_select = Some(item.id);
                                     }
 
-                                    // Right action buttons (Pin & Delete)
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Min),
                                         |ui| {

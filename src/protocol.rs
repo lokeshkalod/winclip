@@ -48,6 +48,15 @@ pub fn socket_path() -> PathBuf {
     }
 }
 
+pub fn ui_socket_path() -> PathBuf {
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        PathBuf::from(runtime_dir).join("winclip-ui.sock")
+    } else {
+        let uid = std::env::var("UID").unwrap_or_else(|_| "1000".to_string());
+        PathBuf::from(format!("/tmp/winclip-ui-{}.sock", uid))
+    }
+}
+
 pub fn data_file_path() -> PathBuf {
     let base = if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
         PathBuf::from(xdg)
