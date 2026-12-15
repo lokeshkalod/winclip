@@ -3,7 +3,7 @@ use crate::protocol::{ClipboardContent, ClipboardItem, Request, Response};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use eframe::egui;
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn run_popup() -> Result<(), eframe::Error> {
     let items = match send_request(&Request::GetHistory) {
@@ -33,7 +33,6 @@ struct ThemeColors {
     bg: egui::Color32,
     border: egui::Color32,
     card_bg: egui::Color32,
-    card_hover: egui::Color32,
     text_primary: egui::Color32,
     text_muted: egui::Color32,
     accent: egui::Color32,
@@ -48,7 +47,6 @@ impl ThemeColors {
             bg: egui::Color32::from_rgba_unmultiplied(32, 32, 32, 248),
             border: egui::Color32::from_rgb(58, 58, 58),
             card_bg: egui::Color32::from_rgb(43, 43, 43),
-            card_hover: egui::Color32::from_rgb(54, 54, 54),
             text_primary: egui::Color32::from_rgb(245, 245, 245),
             text_muted: egui::Color32::from_rgb(165, 165, 165),
             accent: egui::Color32::from_rgb(96, 205, 255),
@@ -63,7 +61,6 @@ impl ThemeColors {
             bg: egui::Color32::from_rgba_unmultiplied(243, 243, 243, 250),
             border: egui::Color32::from_rgb(214, 214, 214),
             card_bg: egui::Color32::from_rgb(255, 255, 255),
-            card_hover: egui::Color32::from_rgb(245, 248, 252),
             text_primary: egui::Color32::from_rgb(27, 27, 27),
             text_muted: egui::Color32::from_rgb(110, 110, 110),
             accent: egui::Color32::from_rgb(0, 103, 192),
@@ -83,6 +80,7 @@ struct WinClipApp {
     dark_mode: bool,
     was_focused: bool,
     daemon_connected: bool,
+    hidden_until: Option<Instant>,
 }
 
 impl WinClipApp {
@@ -98,6 +96,7 @@ impl WinClipApp {
             dark_mode,
             was_focused: false,
             daemon_connected,
+            hidden_until: None,
         }
     }
 
@@ -125,9 +124,24 @@ impl WinClipApp {
         indices
     }
 
-    fn select_and_close(&self, ctx: &egui::Context, id: u64) {
+    fn select_and_close(&mut self, ctx: &egui::Context, id: u64) {
+        // Set clipboard directly from the focused GUI window (required for Wayland),
+        // AND notify daemon (which also persists X11 ownership & triggers Ctrl+V on X11).
+        if let Some(item) = self.items.iter().find(|i| i.id == id) {
+            if let ClipboardContent::Text(text) = &item.content {
+                ctx.copy_text(text.clone());
+            }
+        }
         let _ = send_request(&Request::SelectItem(id));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+
+        // Hide the window instead of exiting immediately so Wayland/X11 clipboard
+        // selection stays alive long enough for the user to paste with Ctrl+V.
+        self.hidden_until = Some(Instant::now() + Duration::from_secs(30));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(30));
+            std::process::exit(0);
+        });
     }
 
     fn toggle_pin(&mut self, id: u64) {
@@ -160,6 +174,22 @@ impl eframe::App for WinClipApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(until) = self.hidden_until {
+            if Instant::now() >= until {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+
+        // Sync egui visuals with dark_mode so search box & scrollbars update too.
+        if self.dark_mode != ctx.style().visuals.dark_mode {
+            ctx.set_visuals(if self.dark_mode {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+        }
+
         let theme = if self.dark_mode {
             ThemeColors::dark()
         } else {
@@ -232,57 +262,58 @@ impl eframe::App for WinClipApp {
         egui::CentralPanel::default()
             .frame(outer_frame)
             .show(ctx, |ui| {
-                // Draggable Windows 11-style Header Bar
-                let header_resp = ui
-                    .horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Clipboard")
-                                .size(16.0)
-                                .strong()
-                                .color(theme.text_primary),
+                // Header Bar: drag ONLY on the title label (never wrapping the right buttons!)
+                ui.horizontal(|ui| {
+                    let title_resp = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new("Clipboard")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(theme.text_primary),
+                            )
+                            .sense(egui::Sense::drag()),
                         );
+                    if title_resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // Vector Close (X) button
-                            if icon_button(ui, &theme, "Close (Esc)", |painter, rect, color| {
-                                draw_cross_icon(painter, rect.center(), 4.5, color);
-                            }) {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Vector Close (X) button
+                        if icon_button(ui, &theme, "Close (Esc)", |painter, rect, color| {
+                            draw_cross_icon(painter, rect.center(), 4.5, color);
+                        }) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+
+                        // Vector Theme toggle button
+                        let is_dark = self.dark_mode;
+                        if icon_button(ui, &theme, "Toggle theme", |painter, rect, color| {
+                            if is_dark {
+                                draw_sun_icon(painter, rect.center(), color);
+                            } else {
+                                draw_moon_icon(painter, rect.center(), color);
                             }
+                        }) {
+                            self.dark_mode = !self.dark_mode;
+                        }
 
-                            // Vector Theme toggle button
-                            let is_dark = self.dark_mode;
-                            if icon_button(ui, &theme, "Toggle theme", |painter, rect, color| {
-                                if is_dark {
-                                    draw_sun_icon(painter, rect.center(), color);
-                                } else {
-                                    draw_moon_icon(painter, rect.center(), color);
-                                }
-                            }) {
-                                self.dark_mode = !self.dark_mode;
-                            }
-
-                            // "Clear all" pill button
-                            let clear_btn = ui.add(
-                                egui::Button::new(
-                                    egui::RichText::new("Clear all")
-                                        .size(12.0)
-                                        .color(theme.text_primary),
-                                )
-                                .fill(theme.pill_bg)
-                                .rounding(egui::Rounding::same(6.0))
-                                .min_size(egui::vec2(68.0, 24.0)),
-                            );
-                            if clear_btn.on_hover_text("Clear unpinned items").clicked() {
-                                self.clear_unpinned();
-                            }
-                        });
-                    })
-                    .response;
-
-                if header_resp.interact(egui::Sense::drag()).drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
+                        // "Clear all" pill button
+                        let clear_btn = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new("Clear all")
+                                    .size(12.0)
+                                    .color(theme.text_primary),
+                            )
+                            .fill(theme.pill_bg)
+                            .rounding(egui::Rounding::same(6.0))
+                            .min_size(egui::vec2(68.0, 24.0)),
+                        );
+                        if clear_btn.on_hover_text("Clear unpinned items").clicked() {
+                            self.clear_unpinned();
+                        }
+                    });
+                });
 
                 ui.add_space(8.0);
 
@@ -371,7 +402,7 @@ impl eframe::App for WinClipApp {
                             card_frame.show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_top(|ui| {
-                                    // Clickable LEFT content area (does NOT overlap Pin/Delete buttons!)
+                                    // Clickable LEFT content area
                                     let content_width = (ui.available_width() - 56.0).max(100.0);
                                     let left_resp = ui
                                         .allocate_ui(egui::vec2(content_width, 0.0), |ui| {
@@ -443,12 +474,10 @@ impl eframe::App for WinClipApp {
                                         clicked_select = Some(item.id);
                                     }
 
-                                    // Right action buttons (Pin & Delete) - independent hitboxes
+                                    // Right action buttons (Pin & Delete)
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Min),
                                         |ui| {
-                                            // Vector Delete (X) button
-                                            let del_hover_color = theme.danger;
                                             let (del_rect, del_resp) = ui.allocate_exact_size(
                                                 egui::vec2(24.0, 24.0),
                                                 egui::Sense::click(),
@@ -458,7 +487,7 @@ impl eframe::App for WinClipApp {
                                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                             }
                                             let x_color = if del_resp.hovered() {
-                                                del_hover_color
+                                                theme.danger
                                             } else {
                                                 theme.text_muted
                                             };
@@ -467,7 +496,6 @@ impl eframe::App for WinClipApp {
                                                 clicked_delete = Some(item.id);
                                             }
 
-                                            // Vector Pin button
                                             let (pin_rect, pin_resp) = ui.allocate_exact_size(
                                                 egui::vec2(24.0, 24.0),
                                                 egui::Sense::click(),
@@ -547,9 +575,7 @@ fn draw_cross_icon(painter: &egui::Painter, c: egui::Pos2, r: f32, color: egui::
 
 fn draw_pin_icon(painter: &egui::Painter, c: egui::Pos2, pinned: bool, color: egui::Color32) {
     let stroke = egui::Stroke::new(1.4, color);
-    // Top cap
     let top_rect = egui::Rect::from_center_size(egui::pos2(c.x, c.y - 3.5), egui::vec2(7.0, 3.0));
-    // Body
     let body_rect = egui::Rect::from_center_size(egui::pos2(c.x, c.y - 0.5), egui::vec2(5.0, 4.0));
     if pinned {
         painter.rect_filled(top_rect, 1.0, color);
@@ -558,7 +584,6 @@ fn draw_pin_icon(painter: &egui::Painter, c: egui::Pos2, pinned: bool, color: eg
         painter.rect_stroke(top_rect, 1.0, stroke);
         painter.rect_stroke(body_rect, 1.0, stroke);
     }
-    // Base bar + needle
     painter.line_segment([egui::pos2(c.x - 4.5, c.y + 2.0), egui::pos2(c.x + 4.5, c.y + 2.0)], stroke);
     painter.line_segment([egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x, c.y + 6.5)], stroke);
 }
